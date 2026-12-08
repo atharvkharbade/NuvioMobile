@@ -1,12 +1,16 @@
 package com.nuvio.app.features.p2p
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
 import android.util.Log
 import com.nuvio.app.core.i18n.localizedP2pUnknownTorrentError
 import com.nuvio.engine.NuvioEngine
 import com.nuvio.engine.NuvioEngineConfig
 import com.nuvio.engine.NuvioEventType
+import com.nuvio.engine.NuvioStorageMode
 import com.nuvio.engine.NuvioStream
 import com.nuvio.engine.NuvioTorrentProfile
 import com.nuvio.engine.NuvioUploadMode
@@ -40,11 +44,18 @@ internal fun buildNuvioEngineConfig(
     cacheDirectory: File,
     uploadEnabled: Boolean,
     torrentProfile: P2pTorrentProfile,
-    diskCacheCapacityBytes: Long,
+    cacheSize: P2pCacheSize,
+    memoryStorageCapacityBytes: Long,
 ): NuvioEngineConfig = NuvioEngineConfig(
     dataDirectory = stateDirectory,
     cacheDirectory = cacheDirectory,
-    diskCacheCapacityBytes = diskCacheCapacityBytes,
+    diskCacheCapacityBytes = cacheSize.bytes,
+    storageMode = if (cacheSize == P2pCacheSize.MEMORY_ONLY) {
+        NuvioStorageMode.Memory
+    } else {
+        NuvioStorageMode.Disk
+    },
+    memoryStorageCapacityBytes = memoryStorageCapacityBytes,
     torrentProfile = when (torrentProfile) {
         P2pTorrentProfile.SOFT -> NuvioTorrentProfile.Soft
         P2pTorrentProfile.BALANCED -> NuvioTorrentProfile.Balanced
@@ -57,6 +68,34 @@ internal fun buildNuvioEngineConfig(
     },
     streamInactivityTimeoutMilliseconds = 0,
 )
+
+internal fun measureP2pPayloadBytes(
+    cacheDirectory: File,
+    storedBytes: (File) -> Long = ::allocatedFileBytes,
+): Long = File(cacheDirectory, "payload")
+    .walkTopDown()
+    .filter { it.isFile }
+    .sumOf(storedBytes)
+
+private fun allocatedFileBytes(file: File): Long = try {
+    val stat = Os.lstat(file.path)
+    minOf(stat.st_size, stat.st_blocks * 512L)
+} catch (_: ErrnoException) {
+    0L
+}
+
+internal fun migrateNestedPayloadDirectory(cacheDirectory: File) {
+    val payloadDirectory = File(cacheDirectory, "payload")
+    val nestedDirectory = File(payloadDirectory, "payload")
+    val entries = nestedDirectory.listFiles() ?: return
+    entries.forEach { entry ->
+        val target = File(payloadDirectory, entry.name)
+        if (target.exists() || !entry.renameTo(target)) {
+            entry.deleteRecursively()
+        }
+    }
+    nestedDirectory.deleteRecursively()
+}
 
 internal fun unexpectedStreamStopError(
     requestId: Long,
@@ -96,7 +135,7 @@ actual object P2pStreamingEngine {
     private data class EngineConfigurationKey(
         val uploadEnabled: Boolean,
         val torrentProfile: P2pTorrentProfile,
-        val diskCacheCapacityBytes: Long,
+        val cacheSize: P2pCacheSize,
     )
 
     private data class DetachedStream(
@@ -129,6 +168,11 @@ actual object P2pStreamingEngine {
 
     fun initialize(context: Context) {
         appContext = context.applicationContext
+        scope.launch {
+            if (engine == null) {
+                refreshCacheStateFromDisk()
+            }
+        }
     }
 
     actual suspend fun startStream(request: P2pStreamRequest): String = withContext(Dispatchers.IO) {
@@ -144,21 +188,13 @@ actual object P2pStreamingEngine {
             _cacheState.value = _cacheState.value.copy(isClearing = true)
             try {
                 val activeEngine = ensureEngine()
-                if (!_cacheState.value.hasMeasurement) {
-                    delay(DIAGNOSTIC_SAMPLE_INTERVAL_MS + 100L)
-                    val initial = activeEngine.stats.value
-                    updateCacheState(
-                        initial.diskCacheUsedBytes,
-                        initial.diskCacheProtectedBytes,
-                    )
-                }
                 val before = activeEngine.stats.value
                 activeEngine.reclaimDiskCache(0L)
                 delay(DIAGNOSTIC_SAMPLE_INTERVAL_MS + 100L)
                 val after = activeEngine.stats.value
                 updateCacheState(after.diskCacheUsedBytes, after.diskCacheProtectedBytes)
                 P2pCacheClearResult(
-                    reclaimedBytes = (before.diskCacheUsedBytes - after.diskCacheUsedBytes)
+                    reclaimedBytes = (after.diskCacheReclaimedBytes - before.diskCacheReclaimedBytes)
                         .coerceAtLeast(0L),
                     remainingBytes = after.diskCacheUsedBytes,
                     protectedBytes = after.diskCacheProtectedBytes,
@@ -449,7 +485,7 @@ actual object P2pStreamingEngine {
         val configurationKey = EngineConfigurationKey(
             uploadEnabled = settings.enableUpload,
             torrentProfile = settings.torrentProfile,
-            diskCacheCapacityBytes = settings.cacheSize.bytes,
+            cacheSize = settings.cacheSize,
         )
         engine?.takeIf { engineConfigurationKey == configurationKey }?.let {
             Log.i(
@@ -467,20 +503,22 @@ actual object P2pStreamingEngine {
         currentCoroutineContext().ensureActive()
         val context = requireContext()
         val stateDirectory = File(context.noBackupFilesDir, "nuvio-engine/state")
-        val cacheDirectory = File(context.cacheDir, "nuvio-engine/payload")
+        val cacheDirectory = File(context.cacheDir, "nuvio-engine")
         check(stateDirectory.mkdirs() || stateDirectory.isDirectory) {
             "Could not create the Nuvio Engine state directory"
         }
         check(cacheDirectory.mkdirs() || cacheDirectory.isDirectory) {
             "Could not create the Nuvio Engine cache directory"
         }
+        migrateNestedPayloadDirectory(cacheDirectory)
         return NuvioEngine.create(
             buildNuvioEngineConfig(
                 stateDirectory = stateDirectory,
                 cacheDirectory = cacheDirectory,
                 uploadEnabled = configurationKey.uploadEnabled,
                 torrentProfile = configurationKey.torrentProfile,
-                diskCacheCapacityBytes = configurationKey.diskCacheCapacityBytes,
+                cacheSize = configurationKey.cacheSize,
+                memoryStorageCapacityBytes = memoryStorageCapacityBytes(context),
             )
         ).also { created ->
             engine = created
@@ -515,6 +553,9 @@ actual object P2pStreamingEngine {
             } catch (error: Exception) {
                 Log.w(TAG, "Error shutting down Nuvio Engine", error)
             }
+            if (engine == null) {
+                refreshCacheStateFromDisk()
+            }
         }
         Log.i(
             DIAGNOSTIC_TAG,
@@ -525,6 +566,13 @@ actual object P2pStreamingEngine {
     private fun observeEngineEvents(activeEngine: NuvioEngine) {
         engineEventsJob?.cancel()
         engineEventsJob = scope.launch {
+            launch {
+                activeEngine.stats.collect { stats ->
+                    if (engine === activeEngine) {
+                        updateCacheState(stats.diskCacheUsedBytes, stats.diskCacheProtectedBytes)
+                    }
+                }
+            }
             activeEngine.events.collect { event ->
                 Log.i(
                     DIAGNOSTIC_TAG,
@@ -602,10 +650,6 @@ actual object P2pStreamingEngine {
                         null
                     }
                     val aggregate = activeEngine.stats.value
-                    updateCacheState(
-                        aggregate.diskCacheUsedBytes,
-                        aggregate.diskCacheProtectedBytes,
-                    )
                     val nowMs = SystemClock.elapsedRealtime()
                     if (nowMs >= nextDiagnosticSampleAtMs) {
                         nextDiagnosticSampleAtMs = nowMs + DIAGNOSTIC_SAMPLE_INTERVAL_MS
@@ -796,6 +840,25 @@ actual object P2pStreamingEngine {
     private fun ensureCurrentGeneration(generation: Long) {
         if (!isCurrentGeneration(generation)) {
             throw CancellationException("P2P stream start was cancelled")
+        }
+    }
+
+    private fun memoryStorageCapacityBytes(context: Context): Long {
+        val activityManager = context.getSystemService(ActivityManager::class.java)
+        val memoryInfo = ActivityManager.MemoryInfo()
+        activityManager?.getMemoryInfo(memoryInfo)
+        return p2pMemoryStorageCapacityBytes(
+            totalMemoryBytes = memoryInfo.totalMem,
+            lowRamDevice = activityManager?.isLowRamDevice ?: true,
+        )
+    }
+
+    private fun refreshCacheStateFromDisk() {
+        val context = appContext ?: return
+        try {
+            updateCacheState(measureP2pPayloadBytes(File(context.cacheDir, "nuvio-engine")), 0L)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not measure the torrent cache", error)
         }
     }
 

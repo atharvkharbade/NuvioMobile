@@ -10,6 +10,8 @@ import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_EVENT_TORRENT_ERROR
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_EVENT_TORRENT_METADATA_READY
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_STATUS_NO_EVENT
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_STATUS_OK
+import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_STORAGE_DISK
+import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_STORAGE_MEMORY
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_TORRENT_PROFILE_BALANCED
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_TORRENT_PROFILE_FAST
 import com.nuvio.app.features.p2p.native.NUVIO_ENGINE_TORRENT_PROFILE_SOFT
@@ -53,6 +55,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -67,16 +70,18 @@ import kotlinx.coroutines.withContext
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSHomeDirectory
 import platform.Foundation.NSLog
+import platform.Foundation.NSProcessInfo
 
 private const val StatsPollIntervalMs = 250L
 private const val StartupStatsPollIntervalMs = 1_000L
+private const val CacheStatsPollIntervalMs = 1_000L
 private const val MemoryCacheCapacityBytes = 64L * 1024L * 1024L
 
 actual object P2pStreamingEngine {
     private data class EngineConfigurationKey(
         val uploadEnabled: Boolean,
         val torrentProfile: P2pTorrentProfile,
-        val diskCacheCapacityBytes: Long,
+        val cacheSize: P2pCacheSize,
     )
 
     private data class NativeEvent(
@@ -106,6 +111,7 @@ actual object P2pStreamingEngine {
         val payloadDownloaded: Long,
         val diskUsed: Long,
         val diskProtected: Long,
+        val diskReclaimed: Long,
     )
 
     private data class StreamStats(
@@ -127,6 +133,7 @@ actual object P2pStreamingEngine {
     private var currentTorrentId: String? = null
     private var currentStream: NativeStream? = null
     private var statsJob: Job? = null
+    private var cacheStatsJob: Job? = null
     private var generation = 0L
     private val knownTorrentIds = mutableSetOf<String>()
 
@@ -209,7 +216,7 @@ actual object P2pStreamingEngine {
             val after = readAggregateStats(activeEngine)
             updateCacheState(after)
             P2pCacheClearResult(
-                reclaimedBytes = (before.diskUsed - after.diskUsed).coerceAtLeast(0L),
+                reclaimedBytes = (after.diskReclaimed - before.diskReclaimed).coerceAtLeast(0L),
                 remainingBytes = after.diskUsed,
                 protectedBytes = after.diskProtected,
             )
@@ -232,7 +239,7 @@ actual object P2pStreamingEngine {
 
     private suspend fun stopLocked(shutdownEngine: Boolean) {
         generation += 1
-        statsJob?.cancel()
+        statsJob?.cancelAndJoin()
         statsJob = null
         val stream = currentStream
         currentStream = null
@@ -257,7 +264,6 @@ actual object P2pStreamingEngine {
                         peers = stats.peers,
                         seeds = stats.seeds,
                     )
-                    updateCacheState(stats)
                 }
             }
             delay(StartupStatsPollIntervalMs)
@@ -276,7 +282,6 @@ actual object P2pStreamingEngine {
                 try {
                     val aggregate = readAggregateStats(activeEngine)
                     val route = readStreamStats(activeEngine, stream.id)
-                    updateCacheState(aggregate)
                     publishStreaming(streamGeneration, stream, aggregate, payloadBaseline, route)
                 } catch (error: Throwable) {
                     if (error is CancellationException) throw error
@@ -320,22 +325,32 @@ actual object P2pStreamingEngine {
         val configuration = EngineConfigurationKey(
             uploadEnabled = settings.enableUpload,
             torrentProfile = settings.torrentProfile,
-            diskCacheCapacityBytes = settings.cacheSize.bytes,
+            cacheSize = settings.cacheSize,
         )
         engine?.takeIf { engineConfigurationKey == configuration }?.let { return it }
         closeEngine()
 
         val stateDirectory = "${NSHomeDirectory()}/Library/Application Support/NuvioEngine/state"
-        val cacheDirectory = "${NSHomeDirectory()}/Library/Caches/NuvioEngine/payload"
+        val cacheDirectory = "${NSHomeDirectory()}/Library/Caches/NuvioEngine"
         createDirectory(stateDirectory)
         createDirectory(cacheDirectory)
+        migrateNestedPayloadDirectory(cacheDirectory)
         val created = memScoped {
             val config = alloc<nuvio_engine_config>()
             nuvio_engine_config_init_sized(config.ptr, sizeOf<nuvio_engine_config>().toUInt())
             config.data_directory = stateDirectory.cstr.getPointer(this)
             config.cache_directory = cacheDirectory.cstr.getPointer(this)
             config.memory_cache_capacity_bytes = MemoryCacheCapacityBytes.toULong()
-            config.disk_cache_capacity_bytes = configuration.diskCacheCapacityBytes.toULong()
+            config.disk_cache_capacity_bytes = configuration.cacheSize.bytes.toULong()
+            config.storage_mode = if (configuration.cacheSize == P2pCacheSize.MEMORY_ONLY) {
+                NUVIO_ENGINE_STORAGE_MEMORY
+            } else {
+                NUVIO_ENGINE_STORAGE_DISK
+            }
+            config.memory_storage_capacity_bytes = p2pMemoryStorageCapacityBytes(
+                totalMemoryBytes = NSProcessInfo.processInfo.physicalMemory.toLong(),
+                lowRamDevice = false,
+            ).toULong()
             config.upload_mode = if (configuration.uploadEnabled) {
                 NUVIO_ENGINE_UPLOAD_UNLIMITED
             } else {
@@ -356,16 +371,29 @@ actual object P2pStreamingEngine {
         }
         engine = created
         engineConfigurationKey = configuration
+        startCacheStatsPolling(created)
         log("engine created configuration=$configuration")
         return created
     }
 
-    private fun closeEngine() {
+    private suspend fun closeEngine() {
         val activeEngine = engine ?: return
         engine = null
         engineConfigurationKey = null
         knownTorrentIds.clear()
+        cacheStatsJob?.cancelAndJoin()
+        cacheStatsJob = null
         nuvio_engine_destroy(activeEngine)
+    }
+
+    private fun startCacheStatsPolling(activeEngine: CPointer<nuvio_engine>) {
+        cacheStatsJob?.cancel()
+        cacheStatsJob = scope.launch {
+            while (isActive) {
+                runCatching { readAggregateStats(activeEngine) }.getOrNull()?.let(::updateCacheState)
+                delay(CacheStatsPollIntervalMs)
+            }
+        }
     }
 
     private suspend fun addMagnet(activeEngine: CPointer<nuvio_engine>, magnet: String): String {
@@ -485,6 +513,7 @@ actual object P2pStreamingEngine {
             payloadDownloaded = stats.total_payload_download_bytes.toLong(),
             diskUsed = stats.disk_cache_used_bytes.toLong(),
             diskProtected = stats.disk_cache_protected_bytes.toLong(),
+            diskReclaimed = stats.disk_cache_reclaimed_bytes.toLong(),
         )
     }
 
@@ -529,6 +558,23 @@ actual object P2pStreamingEngine {
             attributes = null,
             error = null,
         )) { "Could not create Nuvio Engine directory" }
+    }
+
+    private fun migrateNestedPayloadDirectory(cacheDirectory: String) {
+        val manager = NSFileManager.defaultManager
+        val payloadDirectory = "$cacheDirectory/payload"
+        val nestedDirectory = "$payloadDirectory/payload"
+        val entries = manager.contentsOfDirectoryAtPath(nestedDirectory, error = null) ?: return
+        entries.filterIsInstance<String>().forEach { name ->
+            val source = "$nestedDirectory/$name"
+            val target = "$payloadDirectory/$name"
+            if (manager.fileExistsAtPath(target) ||
+                !manager.moveItemAtPath(source, toPath = target, error = null)
+            ) {
+                manager.removeItemAtPath(source, error = null)
+            }
+        }
+        manager.removeItemAtPath(nestedDirectory, error = null)
     }
 
     private fun ratio(value: Long, total: Long): Float =
